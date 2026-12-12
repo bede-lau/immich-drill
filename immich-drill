@@ -1,0 +1,324 @@
+#!/usr/bin/env python3
+"""Restore an Immich snapshot in disposable Docker containers and verify originals."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path, PurePosixPath
+import re
+import secrets
+import signal
+import subprocess
+import sys
+import time
+from uuid import UUID
+
+POSTGRES = "ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0"
+VALKEY = "valkey/valkey:9"
+DUMP_NAME = re.compile(r"immich-db-backup-(\d{8}T\d{6})-(v\d+\.\d+\.\d+)-pg(\d+)(?:\.\d+)?\.sql(?:\.gz)?")
+VERSION = re.compile(r"v[23]\.\d+\.\d+")
+
+
+class DrillError(Exception):
+    pass
+
+
+def docker(*args, data=None, stdin=None, timeout=120):
+    try:
+        result = subprocess.run(
+            ["docker", *args], input=data, stdin=stdin, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, timeout=timeout, check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise DrillError(f"Docker {args[0]} timed out after {timeout}s") from None
+    if result.returncode:
+        # A failing COPY statement can echo a row of personal data. Suppress it.
+        lines = result.stderr.decode(errors="replace").splitlines()
+        reason = next((line for line in lines if "ERROR:" in line or "FATAL:" in line), "")
+        if not reason and lines:
+            reason = lines[-1]
+        raise DrillError(f"Docker {args[0]} failed. {reason[:350]}")
+    return result.stdout.decode().strip()
+
+
+def snapshot(root, explicit, version):
+    if not root.is_dir():
+        raise DrillError(f"Media snapshot directory does not exist: {root}")
+    if explicit:
+        dump = explicit.resolve()
+    else:
+        candidates = [p for p in (root / "backups").glob("immich-db-backup-*")
+                      if p.is_file() and re.fullmatch(r"immich-db-backup-\d{8}T\d{6}-.+\.sql(?:\.gz)?", p.name)]
+        if not candidates:
+            raise DrillError("No timestamped database dump in backups/. Specify --dump and --version.")
+        dump = max(candidates, key=lambda p: p.name)
+    if not dump.is_file() or not dump.name.endswith((".sql", ".sql.gz")) or not dump.stat().st_size:
+        raise DrillError("Expected a nonempty .sql or .sql.gz database dump.")
+    match = DUMP_NAME.fullmatch(dump.name)
+    if match:
+        if match[3] != "14":
+            raise DrillError(f"This version supports PostgreSQL 14 dumps. Found PG{match[3]}.")
+        if version and version != match[2]:
+            raise DrillError("The requested server version conflicts with the backup filename.")
+        version = match[2]
+    if not version or not VERSION.fullmatch(version):
+        raise DrillError("Specify the exact source version, e.g. --version v3.4.2 (Immich 2.x or 3.x).")
+    return dump, version
+
+
+def media_path(root, original):
+    # Paths are read after Immich has migrated them to its default media location.
+    path = PurePosixPath(original)
+    if not path.is_relative_to("/data") or ".." in path.parts:
+        raise DrillError("Unsupported storage path outside /data")
+    relative = path.relative_to("/data")
+    if len(relative.parts) < 2 or relative.parts[0] not in ("upload", "library", "encoded-video"):
+        raise DrillError("Unsupported original path")
+    local = (root / relative).resolve()
+    if not local.is_relative_to(root):
+        raise DrillError("Symlink points outside the snapshot")
+    if not local.is_file():
+        raise DrillError("Missing original")
+    return local
+
+
+# The verifier runs inside the disposable server. It hashes the response stream,
+# without publishing a port or passing keys on the command line.
+VERIFY = """
+const {createHash} = require('node:crypto');
+(async () => {
+  const {id, key, path} = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+  process.on('exit', () => require('node:fs').unlinkSync(path));
+  const response = await fetch('http://127.0.0.1:2283/api/assets/' + id + '/original?edited=false', {
+    headers: {'x-api-key': key}, redirect: 'error'
+  });
+  if (response.status !== 200) {
+    console.log(JSON.stringify({error: 'HTTP ' + response.status}));
+    return;
+  }
+  const hash = createHash('sha1');
+  let size = 0;
+  for await (const chunk of response.body) {
+    hash.update(chunk);
+    size += chunk.length;
+  }
+  console.log(JSON.stringify({size, digest: hash.digest('hex')}));
+})().catch(error => { console.error(error.message); process.exitCode = 1; });
+"""
+STAGE = """
+const fs = require('node:fs');
+const file = process.argv[1];
+fs.mkdirSync(require('node:path').dirname(file), {recursive:true});
+require('node:stream').pipeline(process.stdin, fs.createWriteStream(file, {flags:'wx'}),
+  error => { if (error) { console.error(error.message); process.exitCode = 1; } });
+"""
+PING = """
+fetch('http://127.0.0.1:2283/api/server/ping')
+  .then(r => r.json()).then(x => { if (x.res !== 'pong') process.exitCode = 1; })
+  .catch(() => {process.exitCode = 1;});
+"""
+
+
+class Drill:
+    def __init__(self):
+        self.prefix = "immich-drill-" + secrets.token_hex(6)
+        self.created = []
+        self.keys = {}
+        self.password = secrets.token_hex(24)
+
+    def start(self, role, image, environment, *command):
+        name = f"{self.prefix}-{role}"
+        network = "none" if role == "db" else f"container:{self.db}"
+        options = ["--name", name, "--network", network, "--label", "immich-drill=" + self.prefix]
+        for key, value in environment.items():
+            options.extend(["-e", f"{key}={value}"])
+        # Register before create so an interruption during an image pull is safe.
+        self.created.append(name)
+        docker("create", *options, image, *command, timeout=900)
+        try:
+            docker("start", name, timeout=8)
+        except DrillError:
+            if docker("inspect", "-f", "{{.State.Running}}", name) != "true":
+                raise
+        return name
+
+    def cleanup(self):
+        errors = []
+        for name in reversed(self.created):
+            try:
+                owned = docker("ps", "-aq", "--no-trunc", "--filter", "name=^/" + name + "$",
+                               "--filter", "label=immich-drill=" + self.prefix, timeout=20)
+                if owned:
+                    docker("rm", "-f", "-v", owned, timeout=45)
+            except DrillError as exc:
+                errors.append(f"{name}: {exc}")
+        if errors:
+            raise DrillError("Cleanup incomplete. " + " | ".join(errors))
+
+    def wait(self, name, *probe):
+        deadline = time.monotonic() + 120
+        while time.monotonic() < deadline:
+            try:
+                docker("exec", name, *probe, timeout=8)
+                return
+            except DrillError:
+                if docker("inspect", "-f", "{{.State.Running}}", name) != "true":
+                    raise DrillError(f"{name} exited during startup. Check the dump version and Docker memory.")
+                time.sleep(1)
+        raise DrillError(f"{name} did not become ready within two minutes.")
+
+    def sql(self, query):
+        return docker("exec", "-i", self.db, "psql", "-XqAt", "-v", "ON_ERROR_STOP=1",
+                      "-U", "postgres", "-d", "immich", data=query.encode())
+
+    def start_database(self):
+        self.db = self.start("db", POSTGRES, {"POSTGRES_PASSWORD": self.password, "POSTGRES_DB": "immich"})
+        self.wait(self.db, "pg_isready", "-h", "127.0.0.1", "-U", "postgres", "-d", "immich")
+
+    def import_dump(self, dump):
+        reader = "gzip -dc" if dump.name.endswith(".gz") else "cat"
+        # Check the pg_dump completion marker as the same stream is restored.
+        # A truncated SQL file can end on a valid statement and still omit tables.
+        command = reader + """ | tee >(tail -c 4096 > /tmp/drill-tail) |
+            psql -Xq -1 -v ON_ERROR_STOP=1 -U postgres -d immich -o /dev/null || exit 1
+            wait
+            grep -qx -- '-- PostgreSQL database dump complete' /tmp/drill-tail ||
+                { echo 'Incomplete pg_dump file' >&2; exit 1; }
+        """
+        with dump.open("rb") as source:
+            docker("exec", "-i", "-u", "postgres", self.db, "bash", "-o", "pipefail", "-c",
+                   command, stdin=source, timeout=3600)
+
+    def start_server(self, version):
+        self.start("cache", VALKEY, {})
+        # Only the API runs. The media directory is an empty, writable Docker volume.
+        init = """
+            for d in upload library thumbs encoded-video profile backups; do
+                mkdir -p /data/$d && touch /data/$d/.immich || exit 1
+            done
+            exec start.sh
+        """
+        self.app = self.start("server", "ghcr.io/immich-app/immich-server:" + version, {
+            "DB_HOSTNAME": "127.0.0.1", "DB_PASSWORD": self.password, "REDIS_HOSTNAME": "127.0.0.1",
+            "IMMICH_WORKERS_INCLUDE": "api", "IMMICH_VERSION_CHECK_ENABLED": "false",
+        }, init)
+        self.wait(self.app, "node", "-e", PING)
+
+    def select(self, count):
+        # Interleave random photos and videos so a sample of two includes both when available.
+        condition = """type IN ('IMAGE','VIDEO') AND "deletedAt" IS NULL"""
+        counts = json.loads(self.sql(f"""
+            SELECT json_build_object('eligible', count(*) FILTER (WHERE "libraryId" IS NULL),
+                   'external', count(*) FILTER (WHERE "libraryId" IS NOT NULL))
+            FROM asset WHERE {condition};
+        """))
+        if not counts["eligible"]:
+            raise DrillError("No managed, non-deleted photos or videos in the restored database.")
+        limit = "" if count is None else f"LIMIT {int(count)}"
+        rows = self.sql(f"""
+            SELECT json_build_object('id', id, 'owner', "ownerId", 'type', type,
+                'path', "originalPath", 'sha1', encode(checksum, 'hex'))
+            FROM asset WHERE {condition} AND "libraryId" IS NULL
+            ORDER BY row_number() OVER (PARTITION BY type ORDER BY random()), random() {limit};
+        """)
+        assets = [json.loads(line) for line in rows.splitlines()]
+        expected = counts["eligible"] if count is None else min(count, counts["eligible"])
+        if len(assets) != expected:
+            raise DrillError("Incomplete asset selection from the restored database.")
+        return counts, assets
+
+    def key_for(self, owner):
+        if owner not in self.keys:
+            token = secrets.token_urlsafe(32)
+            digest = hashlib.sha256(token.encode()).hexdigest()
+            self.sql(f"""
+                INSERT INTO api_key (name, key, "userId", permissions)
+                VALUES ('Restore drill', decode('{digest}','hex'), '{UUID(owner)}', ARRAY['asset.download']);
+            """)
+            self.keys[owner] = token
+        return self.keys[owner]
+
+    def verify(self, root, asset):
+        source = media_path(root, asset["path"])
+        with source.open("rb") as stream:
+            docker("exec", "-i", self.app, "node", "-e", STAGE, asset["path"], stdin=stream, timeout=1800)
+        request = {"id": str(UUID(asset["id"])), "key": self.key_for(asset["owner"]),
+                   "path": asset["path"]}
+        response = json.loads(docker("exec", "-i", self.app, "node", "-e", VERIFY,
+                                     data=json.dumps(request).encode(), timeout=1800))
+        if "error" in response:
+            raise DrillError("Original download failed: " + response["error"])
+        if not response["size"] or response["digest"] != asset["sha1"]:
+            raise DrillError("Checksum mismatch or empty download")
+        return response["size"]
+
+
+def run(args):
+    root = args.media.resolve()
+    dump, version = snapshot(root, args.dump, args.version)
+    drill = Drill()
+    print(f"Restoring {dump.name!r}  ·  {drill.prefix}", file=sys.stderr, flush=True)
+    docker("version", "--format", "{{.Server.Version}}", timeout=15)
+    try:
+        drill.start_database()
+        drill.import_dump(dump)
+        drill.start_server(version)
+        counts, assets = drill.select(None if args.all else args.sample)
+        print(f"Checking {len(assets)} of {counts['eligible']} managed originals through Immich {version}",
+              file=sys.stderr, flush=True)
+        results = []
+        for asset in assets:
+            record = {"id": asset["id"], "type": asset["type"], "path": asset["path"]}
+            try:
+                record["bytes"] = drill.verify(root, asset)
+            except (OSError, DrillError) as exc:
+                record["error"] = str(exc)
+            results.append(record)
+            if not args.json:
+                mark = "FAIL" if "error" in record else "PASS"
+                detail = record.get("error") or f"{record['bytes']:,} bytes"
+                print(f"  {mark}  {asset['type']:5}  {asset['id']}  {detail}", flush=True)
+                if "error" in record:
+                    print(f"        {asset['path']!r}")
+    finally:
+        drill.cleanup()
+    passed = sum("error" not in item for item in results)
+    ok = passed == len(results)
+    status = "PASS" if ok else "FAIL"
+    if args.json:
+        print(json.dumps(dict(status=status, dump=dump.name, version=version, **counts,
+                              checked=len(results), passed=passed, results=results)))
+    else:
+        print(f"{status}  {passed}/{len(results)} verified  ·  {counts['eligible']} managed  ·  "
+              f"{counts['external']} external excluded")
+    return 0 if ok else 1
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("media", type=Path, help="snapshot of UPLOAD_LOCATION, including backups/")
+    parser.add_argument("--dump", type=Path, help="specific .sql or .sql.gz file instead of latest")
+    parser.add_argument("--version", help="source Immich tag for a renamed dump, e.g. v3.4.2")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--sample", type=int, default=10, help="number of random originals (default 10)")
+    group.add_argument("--all", action="store_true", help="check every managed photo and video")
+    parser.add_argument("--json", action="store_true", help="write a JSON report to stdout")
+    args = parser.parse_args()
+    if args.sample < 1:
+        parser.error("--sample must be positive")
+    try:
+        return run(args)
+    except (DrillError, OSError, ValueError, RuntimeError) as exc:
+        if args.json:
+            print(json.dumps({"status": "ERROR", "error": str(exc)}))
+        else:
+            print(f"ERROR  {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("Drill interrupted.", file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    sys.exit(main())
