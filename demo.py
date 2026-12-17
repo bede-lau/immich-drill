@@ -2,6 +2,7 @@
 """End-to-end exercise using only synthetic media and a disposable Immich server."""
 import gzip
 import json
+import os
 from pathlib import Path
 import runpy
 import secrets
@@ -69,8 +70,11 @@ def make_backup(root):
 
 
 def check(root, expected, reason=None):
+    # The intentional failure in the demo must never page a real operator.
+    env = os.environ.copy()
+    env.pop("IMMICH_DRILL_WEBHOOK_URL", None)
     run = subprocess.run([sys.executable, str(CLI), str(root), "--all", "--json"],
-                         stdout=subprocess.PIPE, text=True)
+                         stdout=subprocess.PIPE, text=True, env=env)
     report = json.loads(run.stdout)
     errors = [row["error"] for row in report.get("results", []) if "error" in row]
     if (run.returncode != (1 if reason else 0) or report.get("checked") != 2

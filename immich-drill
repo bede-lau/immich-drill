@@ -2,8 +2,12 @@
 """Restore an Immich snapshot in disposable Docker containers and verify originals."""
 
 import argparse
+from datetime import datetime, timedelta
 import hashlib
+import http.client
 import json
+import math
+import os
 from pathlib import Path, PurePosixPath
 import re
 import secrets
@@ -11,12 +15,15 @@ import signal
 import subprocess
 import sys
 import time
+from urllib.parse import urlsplit
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 POSTGRES = "ghcr.io/immich-app/postgres:14-vectorchord0.4.3-pgvectors0.2.0"
 VALKEY = "valkey/valkey:9"
 DUMP_NAME = re.compile(r"immich-db-backup-(\d{8}T\d{6})-(v\d+\.\d+\.\d+)-pg(\d+)(?:\.\d+)?\.sql(?:\.gz)?")
 VERSION = re.compile(r"v[23]\.\d+\.\d+")
+CAPTURE = re.compile(r"immich-db-backup-(\d{8}T\d{6})-")
 
 
 class DrillError(Exception):
@@ -64,6 +71,21 @@ def snapshot(root, explicit, version):
     if not version or not VERSION.fullmatch(version):
         raise DrillError("Specify the exact source version, e.g. --version v3.4.2 (Immich 2.x or 3.x).")
     return dump, version
+
+
+def freshness(dump, limit, zone):
+    # Copying an old snapshot can reset its mtime. Prefer Immich's capture time.
+    match = CAPTURE.match(dump.name)
+    if match:
+        captured = datetime.strptime(match[1], "%Y%m%dT%H%M%S")
+        stamp = captured.replace(tzinfo=zone).timestamp()
+    else:
+        stamp = dump.stat().st_mtime
+    hours = (time.time() - stamp) / 3600
+    if hours < -5 / 60:
+        raise DrillError("Backup timestamp is in the future. Check the clock and --backup-timezone.")
+    return dict(age_hours=round(hours, 3), age_source="filename" if match else "mtime",
+                max_age_hours=limit, stale=hours > limit)
 
 
 def media_path(root, original):
@@ -256,6 +278,11 @@ class Drill:
 def run(args):
     root = args.media.resolve()
     dump, version = snapshot(root, args.dump, args.version)
+    report = dict(dump=dump.name, version=version)
+    if args.max_age_hours is not None:
+        report.update(freshness(dump, args.max_age_hours, args.backup_timezone))
+        if report["stale"]:
+            return dict(report, status="STALE", checked=0)
     drill = Drill()
     print(f"Restoring {dump.name!r}  ·  {drill.prefix}", file=sys.stderr, flush=True)
     docker("version", "--format", "{{.Server.Version}}", timeout=15)
@@ -285,17 +312,95 @@ def run(args):
     passed = sum("error" not in item for item in results)
     ok = passed == len(results)
     status = "PASS" if ok else "FAIL"
+    return dict(report, status=status, **counts, checked=len(results), passed=passed, results=results)
+
+
+def summary(report):
+    status = report["status"]
+    if status == "STALE":
+        return (f"STALE  Backup is {report['age_hours']}h old (limit {report['max_age_hours']:g}h). "
+                "Restore skipped. Check the backup job.")
+    if status == "ERROR":
+        return "ERROR  Restore check could not complete. Check the local drill log."
+    message = (f"{status}  {report['passed']}/{report['checked']} verified  ·  "
+               f"{report['eligible']} managed  ·  {report['external']} external excluded")
+    if status == "FAIL":
+        missing = sum(item.get("error") == "Missing original" for item in report["results"])
+        if missing:
+            message += f"  ·  {missing} missing"
+    return message
+
+
+def notify(url, message):
+    # Never forward a webhook token to a redirect target or include it in errors.
+    target = urlsplit(url)
+    if target.scheme not in ("http", "https") or not target.hostname or target.username or target.fragment:
+        raise ValueError("Invalid webhook URL")
+    client = http.client.HTTPSConnection if target.scheme == "https" else http.client.HTTPConnection
+    connection = client(target.hostname, target.port, timeout=10)
+    try:
+        path = target.path or "/"
+        if target.query:
+            path += "?" + target.query
+        body = json.dumps({"content": "Immich Drill · " + message}).encode()
+        connection.request("POST", path, body, {"Content-Type": "application/json"})
+        response = connection.getresponse()
+        if not 200 <= response.status < 300:
+            raise DrillError(f"HTTP {response.status}")
+    finally:
+        connection.close()
+
+
+def check_once(args):
+    try:
+        report = run(args)
+    except (DrillError, OSError, ValueError, RuntimeError, OverflowError, subprocess.SubprocessError) as exc:
+        report = dict(status="ERROR", error=str(exc))
+    status = report["status"]
+    message = summary(report)
+    webhook = os.environ.get("IMMICH_DRILL_WEBHOOK_URL")
+    if webhook and status != "PASS":
+        try:
+            notify(webhook, message)
+            report["notification"] = "sent"
+        except (DrillError, OSError, ValueError, http.client.HTTPException) as exc:
+            report["notification"] = "failed"
+            reason = str(exc) if isinstance(exc, DrillError) else type(exc).__name__
+            print(f"Webhook delivery failed ({reason}). Check IMMICH_DRILL_WEBHOOK_URL.",
+                  file=sys.stderr, flush=True)
     if args.json:
-        print(json.dumps(dict(status=status, dump=dump.name, version=version, **counts,
-                              checked=len(results), passed=passed, results=results)))
+        print(json.dumps(report), flush=True)
+    elif status == "ERROR":
+        print(f"ERROR  {report['error']}", file=sys.stderr, flush=True)
     else:
-        print(f"{status}  {passed}/{len(results)} verified  ·  {counts['eligible']} managed  ·  "
-              f"{counts['external']} external excluded")
-    return 0 if ok else 1
+        print(message, flush=True)
+    return {"PASS": 0, "FAIL": 1, "STALE": 1, "ERROR": 2}[status]
+
+
+def daily(args):
+    # Compare local wall times so DST and clock adjustments do not shift the schedule.
+    now = datetime.now()
+    target = datetime.combine(now.date(), args.daily)
+    if target < now.replace(second=0, microsecond=0):
+        target += timedelta(days=1)
+    while True:
+        print(f"Next drill at {target:%Y-%m-%d %H:%M} local time", file=sys.stderr, flush=True)
+        while (delay := (target - datetime.now()).total_seconds()) > 0:
+            time.sleep(min(30, delay))
+        # Catch up once after sleep. Never overlap checks or replay missed days.
+        started = datetime.now()
+        print(f"Starting daily drill at {started:%Y-%m-%d %H:%M}", file=sys.stderr, flush=True)
+        check_once(args)
+        now = datetime.now()
+        earliest = max(started.date(), target.date()) + timedelta(days=1)
+        target = datetime.combine(max(earliest, now.date()), args.daily)
+        if target <= now:
+            target += timedelta(days=1)
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, epilog=(
+        "Set IMMICH_DRILL_WEBHOOK_URL to POST a failure summary to a Discord or JSON webhook."))
     parser.add_argument("media", type=Path, help="snapshot of UPLOAD_LOCATION, including backups/")
     parser.add_argument("--dump", type=Path, help="specific .sql or .sql.gz file instead of latest")
     parser.add_argument("--version", help="source Immich tag for a renamed dump, e.g. v3.4.2")
@@ -303,17 +408,30 @@ def main():
     group.add_argument("--sample", type=int, default=10, help="number of random originals (default 10)")
     group.add_argument("--all", action="store_true", help="check every managed photo and video")
     parser.add_argument("--json", action="store_true", help="write a JSON report to stdout")
+    parser.add_argument("--daily", metavar="HH:MM", help="keep running and check daily at this local time")
+    parser.add_argument("--max-age-hours", type=float, help="reject older dumps (default 30 in daily mode)")
+    parser.add_argument("--backup-timezone", metavar="ZONE", help="dump filename time zone, e.g. UTC (default local)")
     args = parser.parse_args()
     if args.sample < 1:
         parser.error("--sample must be positive")
+    if args.max_age_hours is not None and (not math.isfinite(args.max_age_hours) or args.max_age_hours <= 0):
+        parser.error("--max-age-hours must be a positive finite number")
+    if args.backup_timezone is not None:
+        try:
+            args.backup_timezone = ZoneInfo(args.backup_timezone)
+        except (ValueError, ZoneInfoNotFoundError):
+            parser.error("Unknown --backup-timezone. Use an IANA time zone, e.g. UTC.")
+    if args.daily is not None:
+        if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", args.daily):
+            parser.error("--daily requires a local time in HH:MM format")
+        args.daily = datetime.strptime(args.daily, "%H:%M").time()
+        if args.max_age_hours is None:
+            args.max_age_hours = 30
     try:
-        return run(args)
-    except (DrillError, OSError, ValueError, RuntimeError) as exc:
-        if args.json:
-            print(json.dumps({"status": "ERROR", "error": str(exc)}))
+        if args.daily is not None:
+            daily(args)
         else:
-            print(f"ERROR  {exc}", file=sys.stderr)
-        return 2
+            return check_once(args)
     except KeyboardInterrupt:
         print("Drill interrupted.", file=sys.stderr)
         return 130
